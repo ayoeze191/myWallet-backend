@@ -1,0 +1,114 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: wallet-api
+  labels:
+    app.kubernetes.io/name: wallet-api
+spec:
+  # One replica on purpose: the app runs its background sweeps (ajo
+  # collections, Paystack reconciliation) inside the web process, so every
+  # extra replica would run them again. They're idempotent, so it would be
+  # safe, just wasteful. Scaling out means moving those sweeps into their
+  # own Deployment or CronJob first.
+  replicas: 1
+  revisionHistoryLimit: 5 # how far back `kubectl rollout undo` can go
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: wallet-api
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      # Start the new pod and wait until it's Ready before stopping the old
+      # one: zero-downtime deploys even with a single replica.
+      maxSurge: 1
+      maxUnavailable: 0
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: wallet-api
+    spec:
+      # The app never talks to the Kubernetes API, so it gets no token.
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000 # the "node" user baked into the image
+        runAsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: api
+          image: wallet-api # rewritten to <acr>/wallet-api:<sha> by the pipeline
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 4000
+            - name: metrics
+              containerPort: 9464
+          envFrom:
+            - configMapRef:
+                name: wallet-api-config
+            - secretRef:
+                name: wallet-api-secrets
+          resources:
+            # requests = what the scheduler reserves on the node.
+            # limits   = the ceiling. Over the memory limit the container is
+            #            killed (OOMKilled); over the CPU limit it's throttled.
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+
+          # Three different questions, three probes:
+          #
+          # startup:   "has it finished booting?" Runs first; the others wait
+          #            for it. Boot includes running DB migrations, so this
+          #            allows up to 60s (30 x 2s) before giving up.
+          startupProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 2
+            failureThreshold: 30
+          # readiness: "should it receive traffic right now?" Checks the DB.
+          #            Failing removes the pod from the Service, no restart.
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+          # liveness:  "is it stuck?" Failing 3 times in a row restarts the
+          #            container. Doesn't check the DB, because restarting
+          #            the API can't fix a database outage.
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 20
+            timeoutSeconds: 3
+            failureThreshold: 3
+
+          lifecycle:
+            # When a pod is told to stop, removing it from the load
+            # balancer happens in parallel and takes a moment. Waiting 5s
+            # before SIGTERM avoids sending requests to a closing server.
+            preStop:
+              exec:
+                command: ["sleep", "5"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        # The root filesystem is read-only; give Node a scratch dir.
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi

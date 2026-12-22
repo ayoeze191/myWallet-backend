@@ -1,0 +1,149 @@
+# Continuous Integration: proves a change is safe before it's merged.
+# Needs no Azure account; everything runs on GitHub's own runners.
+#
+#   test        lint + unit/integration tests against a real Postgres
+#   image       build the production image, scan it for vulnerabilities
+#   kind-smoke  deploy the whole stack to a throwaway Kubernetes cluster
+#               and check it end to end
+name: CI
+
+on:
+  pull_request:
+    branches: [master]
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+# A newer push to the same PR cancels the older, now-pointless run.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+# Least privilege: jobs get read-only access unless they ask for more.
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Lint & test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+
+    # A real Postgres for the tests, started next to the job.
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: ci
+          POSTGRES_PASSWORD: ci # throwaway, exists only for this job
+          POSTGRES_DB: wallet_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U ci -d wallet_ci"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+    env:
+      DATABASE_URL: postgresql://ci:ci@localhost:5432/wallet_ci
+      JWT_SECRET: ci-only-not-a-secret
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          cache: npm
+
+      # `npm ci` installs exactly what package-lock.json says, nothing newer.
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run migrate
+      - run: npm test
+
+  image:
+    name: Build & scan image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      security-events: write # to upload scan results to the Security tab
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Build image
+        run: docker build -t wallet-api:${{ github.sha }} .
+
+      # Gate: fail the build on HIGH/CRITICAL vulnerabilities that already
+      # have a fixed version available (unfixable ones would block every
+      # build without anything we can do about them).
+      - name: Trivy scan (fails on fixable HIGH/CRITICAL)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: wallet-api:${{ github.sha }}
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
+          format: table
+
+      # Full report for the repo's Security → Code scanning tab. Runs even
+      # if the gate failed, so you can see what to fix.
+      - name: Trivy scan (SARIF report)
+        if: always()
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: wallet-api:${{ github.sha }}
+          format: sarif
+          output: trivy-results.sarif
+          skip-setup-trivy: true
+
+      - name: Upload to GitHub Security tab
+        if: always()
+        # Code scanning needs a public repo or GitHub Advanced Security.
+        # Don't fail the build when it isn't available.
+        continue-on-error: true
+        uses: github/codeql-action/upload-sarif@33d7b85da1a04171e211befe2c739303b9a4c066 # v4.39.3
+        with:
+          sarif_file: trivy-results.sarif
+          category: trivy-image
+
+  kind-smoke:
+    name: Kubernetes smoke test (kind)
+    needs: test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # A single-node Kubernetes cluster running inside a Docker container
+      # on the runner. Deleted when the job ends.
+      - name: Create kind cluster
+        uses: helm/kind-action@ea822c7bf1874f08e5a491df991c228edffc3376 # v1.15.2
+        with:
+          cluster_name: wallet
+          wait: 120s
+
+      - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
+        with:
+          version: v4.3.2
+
+      # The same script you run locally: build, load, monitoring, secrets,
+      # manifests. CI and your laptop exercise exactly the same path.
+      - name: Deploy full stack
+        run: ./scripts/kind-up.sh
+        env:
+          CLUSTER_NAME: wallet
+
+      - name: Smoke test
+        run: ./scripts/smoke-test.sh
+
+      - name: Dump cluster state on failure
+        if: failure()
+        run: |
+          kubectl get pods -A -o wide
+          kubectl -n wallet get events --sort-by=.lastTimestamp | tail -40
+          kubectl -n wallet describe pods
+          kubectl -n wallet logs deployment/wallet-api --all-containers --tail=200 || true
+          kubectl -n wallet logs statefulset/postgres --tail=100 || true

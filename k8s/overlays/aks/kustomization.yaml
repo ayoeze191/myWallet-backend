@@ -1,0 +1,49 @@
+# Azure Kubernetes Service. Applied by .github/workflows/deploy.yml with
+# `kubectl apply -k k8s/overlays/aks`.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+resources:
+  - ../../base
+
+configMapGenerator:
+  - name: wallet-api-config
+    behavior: merge
+    envs:
+      # Placeholders in git; the deploy pipeline overwrites this file with
+      # real values from `terraform output` just before applying.
+      - infra.env
+
+patches:
+  # Make the API public: AKS gives a LoadBalancer Service a public IP on
+  # the cluster's Azure Load Balancer, and the DNS-label annotation gives
+  # that IP a free name: <label>.<region>.cloudapp.azure.com
+  - target:
+      kind: Service
+      name: wallet-api
+    patch: |-
+      apiVersion: v1
+      kind: Service
+      metadata:
+        name: wallet-api
+        annotations:
+          service.beta.kubernetes.io/azure-dns-label-name: set-by-replacement
+          # Azure's load balancer health-checks the pod over HTTP rather
+          # than just opening a TCP connection.
+          service.beta.kubernetes.io/azure-load-balancer-health-probe-request-path: /health
+      spec:
+        type: LoadBalancer
+
+# Copies API_DNS_LABEL from the ConfigMap onto the Service annotation, so
+# the label is defined in exactly one place (infra.env).
+replacements:
+  - source:
+      kind: ConfigMap
+      name: wallet-api-config
+      fieldPath: data.API_DNS_LABEL
+    targets:
+      - select:
+          kind: Service
+          name: wallet-api
+        fieldPaths:
+          - metadata.annotations.[service.beta.kubernetes.io/azure-dns-label-name]

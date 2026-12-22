@@ -1,0 +1,16 @@
+# A separate disk for backups, so a corrupted data disk doesn't take the
+# backups with it. Limitation: it lives in the same cluster, so destroying
+# the cluster deletes it too. Copy a dump off-cluster before a destroy
+# (see docs/runbook.md); uploading to Azure Blob Storage is the next step.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: postgres-backups
+  labels:
+    app.kubernetes.io/name: postgres-backup
+spec:
+  accessModes: ["ReadWriteOnce"]
+  # Default storage class (Azure Standard SSD on AKS, local folder on kind).
+  resources:
+    requests:
+      storage: 4Gi

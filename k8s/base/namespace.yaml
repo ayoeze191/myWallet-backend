@@ -1,0 +1,9 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: wallet
+  labels:
+    # Kubernetes' built-in admission check: rejects any pod in this
+    # namespace that runs as root, mounts host paths, adds capabilities, etc.
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/enforce-version: latest

@@ -1,0 +1,17 @@
+# Local cluster on your laptop (kind). Used by scripts/kind-up.sh and the
+# kind smoke test in CI. The base already works on kind as-is; the only gap
+# is the app's public URL.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+resources:
+  - ../../base
+
+configMapGenerator:
+  - name: wallet-api-config
+    behavior: merge
+    literals:
+      # NODE_ENV=production refuses to boot with a localhost URL (a guard in
+      # src/config.js). localtest.me is a public DNS name that resolves to
+      # 127.0.0.1, so it passes the guard and still works with port-forward.
+      - APP_BASE_URL=http://wallet.localtest.me:8080

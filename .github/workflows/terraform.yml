@@ -1,0 +1,212 @@
+# Infrastructure as Code pipeline for infra/.
+#
+# Always (no Azure account needed):
+#   static   fmt check, validate (without touching remote state), tflint
+#
+# Needs Azure (see README "Going to Azure"):
+#   plan     manual run, or automatically on PRs once AZURE_ENABLED=true
+#            (plan is posted as a PR comment / shown in the run summary)
+#   apply    manual run with action=apply, or automatically on push to
+#            master once AZURE_ENABLED=true; always gated by the
+#            "production" environment
+#
+# AZURE_ENABLED is a repository *variable* (Settings → Secrets and variables
+# → Actions → Variables). Unset = the Azure jobs are skipped, not failed.
+name: Terraform
+
+on:
+  pull_request:
+    branches: [master]
+    paths:
+      - "infra/**"
+      - ".github/workflows/terraform.yml"
+  push:
+    branches: [master]
+    paths:
+      - "infra/**"
+      - ".github/workflows/terraform.yml"
+  workflow_dispatch:
+    inputs:
+      action:
+        description: "plan = show what would change. apply = make the changes."
+        type: choice
+        options: [plan, apply]
+        default: plan
+
+# Never run two Terraform jobs against the same state at once, and never
+# cancel one halfway through an apply.
+concurrency:
+  group: terraform-dev
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    working-directory: infra
+
+env:
+  TF_VERSION: 1.17.2
+  TFLINT_VERSION: v0.66.0
+  TF_IN_AUTOMATION: "true"
+  TF_INPUT: "false"
+
+jobs:
+  static:
+    name: fmt · validate · tflint
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+
+      - name: terraform fmt
+        run: terraform fmt -check -recursive -diff
+
+      # -backend=false: download providers but don't connect to the state
+      # storage account, so this works without any Azure credentials.
+      - name: terraform init (no backend)
+        run: terraform init -backend=false
+
+      - name: terraform validate
+        run: terraform validate
+
+      - uses: terraform-linters/setup-tflint@6ffdbaa3be476b3431f7275c26966ef32ff60337 # v6.3.2
+        with:
+          tflint_version: ${{ env.TFLINT_VERSION }}
+
+      - name: tflint
+        run: |
+          tflint --init
+          tflint --format compact
+        env:
+          GITHUB_TOKEN: ${{ github.token }} # avoids GitHub API rate limits when downloading plugins
+
+  plan:
+    name: Plan
+    needs: static
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'pull_request' && vars.AZURE_ENABLED == 'true')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      id-token: write # lets the job request an OIDC token to log in to Azure
+      pull-requests: write # to post the plan as a PR comment
+    env:
+      # OIDC: GitHub vouches for this workflow run, Azure trusts GitHub
+      # (via the federated credential you set up once), and no password or
+      # client secret exists anywhere.
+      ARM_USE_OIDC: "true"
+      ARM_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+      ARM_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+      ARM_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+
+      - name: terraform init
+        run: terraform init -backend-config=envs/dev.backend.hcl
+
+      - name: terraform plan
+        id: plan
+        run: |
+          set -o pipefail
+          terraform plan -var-file=envs/dev.tfvars -out=tfplan -no-color | tee plan.txt
+
+      - name: Plan → run summary
+        if: always() && steps.plan.outcome != 'skipped'
+        run: |
+          {
+            echo "## Terraform plan (dev)"
+            echo '```'
+            tail -c 60000 plan.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Plan → PR comment
+        if: github.event_name == 'pull_request' && always() && steps.plan.outcome != 'skipped'
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          PLAN_OUTCOME: ${{ steps.plan.outcome }}
+        with:
+          script: |
+            const fs = require('fs');
+            const marker = '<!-- terraform-plan:dev -->';
+            let plan = fs.readFileSync('infra/plan.txt', 'utf8');
+            // GitHub comments max out at 65,536 chars; keep the end, where
+            // the "Plan: X to add" summary is.
+            if (plan.length > 60000) plan = '…(truncated)…\n' + plan.slice(-60000);
+            const summary = (plan.match(/^Plan: .*$/m) || plan.match(/^No changes\..*$/m) || ['See details'])[0];
+            const icon = process.env.PLAN_OUTCOME === 'success' ? '✅' : '❌';
+            const body = `${marker}\n### ${icon} Terraform plan (dev): ${summary}\n\n<details><summary>Full plan</summary>\n\n\`\`\`hcl\n${plan}\n\`\`\`\n</details>\n\n_Commit ${context.sha.slice(0, 7)} · [run](${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId})_`;
+
+            // Update our earlier comment instead of adding one per push.
+            const { data: comments } = await github.rest.issues.listComments({
+              ...context.repo, issue_number: context.issue.number, per_page: 100,
+            });
+            const existing = comments.find((c) => c.body?.includes(marker));
+            if (existing) {
+              await github.rest.issues.updateComment({ ...context.repo, comment_id: existing.id, body });
+            } else {
+              await github.rest.issues.createComment({ ...context.repo, issue_number: context.issue.number, body });
+            }
+
+  apply:
+    name: Apply
+    needs: static
+    if: >-
+      (github.event_name == 'workflow_dispatch' && inputs.action == 'apply') ||
+      (github.event_name == 'push' && vars.AZURE_ENABLED == 'true')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    # The "production" environment can require a human to click "Approve"
+    # before this job starts (Settings → Environments → production →
+    # Required reviewers). That's the last line of defence before changing
+    # real infrastructure.
+    environment: production
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      ARM_USE_OIDC: "true"
+      ARM_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+      ARM_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+      ARM_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+
+      - name: terraform init
+        run: terraform init -backend-config=envs/dev.backend.hcl
+
+      # Plan and apply the *saved* plan, so what's applied is exactly what
+      # was printed in the log just above it.
+      - name: terraform plan
+        run: terraform plan -var-file=envs/dev.tfvars -out=tfplan -no-color
+
+      - name: terraform apply
+        run: terraform apply -no-color tfplan
+
+      - name: Outputs → run summary
+        run: |
+          {
+            echo "## Infrastructure ready"
+            echo '```'
+            terraform output -no-color
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

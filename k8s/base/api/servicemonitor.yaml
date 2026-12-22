@@ -1,0 +1,19 @@
+# Tells Prometheus (installed by kube-prometheus-stack) to scrape the API.
+# ServiceMonitor is a custom resource type that the Prometheus Operator adds
+# to the cluster, which is why the pipeline installs the Helm chart before
+# applying these manifests.
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: wallet-api
+  labels:
+    app.kubernetes.io/name: wallet-api
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: wallet-api
+      app.kubernetes.io/component: metrics
+  endpoints:
+    - port: metrics
+      path: /metrics
+      interval: 30s

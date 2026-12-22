@@ -1,0 +1,36 @@
+# The API's Service: a stable in-cluster address in front of the pod(s).
+# ClusterIP here = reachable only inside the cluster. The AKS overlay
+# turns it into a public LoadBalancer; on kind you use port-forward.
+apiVersion: v1
+kind: Service
+metadata:
+  name: wallet-api
+  labels:
+    app.kubernetes.io/name: wallet-api
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: wallet-api
+  ports:
+    # Only the API port. The metrics port (9464) is deliberately not here.
+    - name: http
+      port: 80
+      targetPort: http
+---
+# Internal-only Service for the metrics port, so Prometheus can find the
+# pods. Never made public in any environment.
+apiVersion: v1
+kind: Service
+metadata:
+  name: wallet-api-metrics
+  labels:
+    app.kubernetes.io/name: wallet-api
+    app.kubernetes.io/component: metrics
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: wallet-api
+  ports:
+    - name: metrics
+      port: 9464
+      targetPort: metrics

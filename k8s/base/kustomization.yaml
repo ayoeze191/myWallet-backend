@@ -1,0 +1,52 @@
+# The shared base: everything that's identical on every cluster.
+# Environment-specific tweaks live in ../overlays/<env>/ — each overlay
+# pulls this base in and patches only what differs. Preview any overlay with:
+#   kubectl kustomize k8s/overlays/kind
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+# Every namespaced resource below lands in this namespace.
+namespace: wallet
+
+labels:
+  - pairs:
+      app.kubernetes.io/part-of: wallet
+    includeSelectors: false
+
+resources:
+  - namespace.yaml
+  - api/deployment.yaml
+  - api/service.yaml
+  - api/servicemonitor.yaml
+  - postgres/service.yaml
+  - postgres/statefulset.yaml
+  - backup/pvc.yaml
+  - backup/cronjob.yaml
+
+configMapGenerator:
+  # Non-secret settings, exposed to the API as environment variables.
+  # Kustomize appends a hash of the contents to the name, so changing a
+  # value produces a new ConfigMap name, which changes the Deployment, which
+  # triggers a rolling restart. Pods never run with stale config.
+  # Overlays add APP_BASE_URL (it differs per environment).
+  - name: wallet-api-config
+    envs:
+      - api/config.env
+
+  # The Grafana dashboard. Grafana's sidecar watches for ConfigMaps with
+  # this label in any namespace and loads them automatically.
+  - name: wallet-api-dashboard
+    files:
+      - dashboards/wallet-api.json
+    options:
+      disableNameSuffixHash: true
+      labels:
+        grafana_dashboard: "1"
+
+# The image name in deployment.yaml is just "wallet-api". This sets which
+# image that means; the AKS pipeline overrides it with
+# <acr>.azurecr.io/wallet-api:<commit-sha>.
+images:
+  - name: wallet-api
+    newName: wallet-api
+    newTag: local

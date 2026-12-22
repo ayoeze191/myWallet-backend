@@ -1,4 +1,7 @@
-version: '3.9'
+# Local development: `docker compose up --build`
+# API on http://localhost:4000, metrics on http://localhost:9464/metrics.
+# These credentials are for a throwaway local database only; real ones are
+# injected into Kubernetes by the deploy pipeline.
 
 services:
   postgres:
@@ -10,7 +13,7 @@ services:
       POSTGRES_USER: ourwallet_user
       POSTGRES_PASSWORD: ourwallet_password
     ports:
-      - '5432:5432'
+      - '127.0.0.1:5432:5432'
     volumes:
       - outwallet_postgres_data:/var/lib/postgresql/data
     healthcheck:
@@ -18,6 +21,28 @@ services:
       interval: 10s
       timeout: 5s
       retries: 5
+
+  api:
+    build: .
+    container_name: ourwallet-api
+    restart: unless-stopped
+    # Optional: JWT_SECRET, PAYSTACK_SECRET_KEY etc. from your .env.
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      # Overrides .env: inside Compose, Postgres is reachable by service
+      # name, not localhost.
+      DATABASE_URL: postgresql://ourwallet_user:ourwallet_password@postgres:5432/ourwallet
+      # The image defaults to production, which demands public URLs.
+      NODE_ENV: development
+      JWT_SECRET: ${JWT_SECRET:-local-dev-only-secret}
+    ports:
+      - '4000:4000'
+      - '9464:9464'
+    depends_on:
+      postgres:
+        condition: service_healthy
 
 volumes:
   outwallet_postgres_data:

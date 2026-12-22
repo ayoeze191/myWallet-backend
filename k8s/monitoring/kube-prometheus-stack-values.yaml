@@ -1,0 +1,110 @@
+# Values for the kube-prometheus-stack Helm chart, installed by deploy.yml:
+#   helm upgrade --install monitoring prometheus-community/kube-prometheus-stack \
+#     -n monitoring -f k8s/monitoring/kube-prometheus-stack-values.yaml
+#
+# The chart's defaults assume a roomy cluster. Everything here shrinks it to
+# share a single 2 vCPU / 4 GB node with the app, AKS's own system pods and
+# the Container Insights agent.
+
+# Alerting needs somewhere to send alerts (Slack, email...). Off until
+# there's a receiver configured; saves ~100 MB.
+alertmanager:
+  enabled: false
+
+# AKS runs etcd, the scheduler, controller-manager and kube-proxy itself and
+# doesn't let us scrape them. Left on, these show up as permanently "down"
+# targets and fire false alerts.
+kubeEtcd:
+  enabled: false
+kubeScheduler:
+  enabled: false
+kubeControllerManager:
+  enabled: false
+kubeProxy:
+  enabled: false
+defaultRules:
+  rules:
+    etcd: false
+    kubeSchedulerAlerting: false
+    kubeSchedulerRecording: false
+    kubeControllerManager: false
+    kubeProxy: false
+
+prometheus:
+  prometheusSpec:
+    # Short history, stored on the pod's own scratch space (emptyDir): no
+    # extra disk to pay for. Metrics are lost if the pod restarts, which is
+    # an acceptable trade for a dev cluster.
+    retention: 2d
+    retentionSize: 1GB
+    scrapeInterval: 30s
+    evaluationInterval: 30s
+    resources:
+      requests:
+        cpu: 100m
+        memory: 400Mi
+      limits:
+        memory: 800Mi
+    # By default Prometheus only picks up ServiceMonitors carrying this Helm
+    # release's label. These make it pick up ours (k8s/api/servicemonitor.yaml)
+    # from any namespace.
+    serviceMonitorSelectorNilUsesHelmValues: false
+    podMonitorSelectorNilUsesHelmValues: false
+    ruleSelectorNilUsesHelmValues: false
+
+grafana:
+  # Login comes from the "grafana-admin" Secret that the pipeline creates
+  # from the GRAFANA_ADMIN_PASSWORD GitHub secret.
+  admin:
+    existingSecret: grafana-admin
+    userKey: admin-user
+    passwordKey: admin-password
+  persistence:
+    enabled: false # dashboards are provisioned from git, nothing to keep
+  service:
+    type: ClusterIP # reach it with `kubectl port-forward`, not the internet
+  # Grafana 13 is OOMKilled at 256Mi while it starts and migrates its
+  # internal database (found by the kind smoke test). The request stays
+  # small (what the node reserves); the limit leaves room for that peak.
+  resources:
+    requests:
+      cpu: 50m
+      memory: 160Mi
+    limits:
+      memory: 512Mi
+  sidecar:
+    dashboards:
+      enabled: true
+      label: grafana_dashboard
+      labelValue: "1"
+      searchNamespace: ALL # find our dashboard ConfigMap in the wallet namespace
+    resources:
+      requests:
+        cpu: 10m
+        memory: 64Mi
+      limits:
+        memory: 128Mi
+
+prometheusOperator:
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      memory: 200Mi
+
+kube-state-metrics:
+  resources:
+    requests:
+      cpu: 10m
+      memory: 48Mi
+    limits:
+      memory: 128Mi
+
+prometheus-node-exporter:
+  resources:
+    requests:
+      cpu: 10m
+      memory: 24Mi
+    limits:
+      memory: 64Mi

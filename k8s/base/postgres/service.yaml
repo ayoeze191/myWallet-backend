@@ -1,0 +1,19 @@
+# Gives Postgres a stable in-cluster address: postgres.wallet.svc.cluster.local
+# (or just "postgres" from inside the wallet namespace). Never exposed
+# publicly.
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres
+  labels:
+    app.kubernetes.io/name: postgres
+spec:
+  # Headless: DNS points straight at the pod rather than a virtual IP,
+  # which is how StatefulSets give each replica a stable identity.
+  clusterIP: None
+  selector:
+    app.kubernetes.io/name: postgres
+  ports:
+    - name: postgres
+      port: 5432
+      targetPort: postgres

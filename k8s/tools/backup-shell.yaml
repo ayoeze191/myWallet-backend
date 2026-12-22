@@ -1,0 +1,56 @@
+# A temporary pod for working with backups by hand (see docs/runbook.md).
+# It mounts the backup disk and has the Postgres client tools. Not part of
+# any overlay; create it when needed and delete it afterwards:
+#
+#   kubectl apply -f k8s/tools/backup-shell.yaml
+#   kubectl -n wallet exec -it backup-shell -- sh
+#   kubectl -n wallet delete pod backup-shell
+apiVersion: v1
+kind: Pod
+metadata:
+  name: backup-shell
+  namespace: wallet
+  labels:
+    app.kubernetes.io/name: backup-shell
+spec:
+  restartPolicy: Never
+  automountServiceAccountToken: false
+  # Deletes itself after 2 hours if forgotten.
+  activeDeadlineSeconds: 7200
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 70
+    runAsGroup: 70
+    fsGroup: 70
+    seccompProfile:
+      type: RuntimeDefault
+  containers:
+    - name: shell
+      image: postgres:16-alpine
+      command: ["sleep", "7200"]
+      env:
+        - name: PGHOST
+          value: postgres
+        - name: PGUSER
+          valueFrom:
+            secretKeyRef: { name: postgres-credentials, key: POSTGRES_USER }
+        - name: PGPASSWORD
+          valueFrom:
+            secretKeyRef: { name: postgres-credentials, key: POSTGRES_PASSWORD }
+        - name: PGDATABASE
+          valueFrom:
+            secretKeyRef: { name: postgres-credentials, key: POSTGRES_DB }
+      resources:
+        requests: { cpu: 10m, memory: 32Mi }
+        limits: { cpu: 500m, memory: 256Mi }
+      securityContext:
+        allowPrivilegeEscalation: false
+        capabilities:
+          drop: ["ALL"]
+      volumeMounts:
+        - name: backups
+          mountPath: /backups
+  volumes:
+    - name: backups
+      persistentVolumeClaim:
+        claimName: postgres-backups

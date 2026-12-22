@@ -1,0 +1,224 @@
+# Deploys the app to AKS. Manual for now (Actions → Deploy → Run workflow),
+# because there's no Azure account yet. To deploy on every push to master
+# later, add under `on:`
+#
+#   push:
+#     branches: [master]
+#     paths-ignore: ["infra/**", "docs/**", "**.md"]
+#
+# Steps: build → push to ACR → monitoring → secrets → apply → wait for
+# rollout → roll back automatically if the new version never becomes healthy.
+name: Deploy
+
+on:
+  workflow_dispatch:
+    inputs:
+      skip_monitoring:
+        description: "Skip the kube-prometheus-stack upgrade (faster redeploys)"
+        type: boolean
+        default: false
+
+# One deploy at a time; a second one waits instead of racing the first.
+concurrency:
+  group: deploy-dev
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  id-token: write # OIDC login to Azure
+
+env:
+  TF_VERSION: 1.17.2
+  KPS_CHART_VERSION: 93.5.0 # keep in sync with scripts/kind-up.sh
+  IMAGE_NAME: wallet-api
+
+jobs:
+  deploy:
+    name: Build, push & deploy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    environment: production
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # ---- Log in to Azure (no secrets, OIDC) ----------------------------------
+      - name: Azure login (OIDC)
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      # ---- Read names from Terraform, so infra and deploy never disagree --------
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+
+      - name: Read Terraform outputs
+        working-directory: infra
+        env:
+          ARM_USE_OIDC: "true"
+          ARM_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          ARM_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          ARM_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+        run: |
+          terraform init -input=false -backend-config=envs/dev.backend.hcl >/dev/null
+          out() { terraform output -raw "$1"; }
+          {
+            echo "RESOURCE_GROUP=$(out resource_group_name)"
+            echo "AKS_NAME=$(out aks_name)"
+            echo "ACR_NAME=$(out acr_name)"
+            echo "ACR_LOGIN_SERVER=$(out acr_login_server)"
+            echo "API_DNS_LABEL=$(out api_dns_label)"
+            echo "API_URL=$(out api_url)"
+          } >> "$GITHUB_ENV"
+
+      # ---- Image ------------------------------------------------------------------
+      # Tagged with the commit SHA: every image is traceable to the exact
+      # code it was built from, and a rollback is just "the previous SHA".
+      - name: Build & push image to ACR
+        run: |
+          IMAGE="$ACR_LOGIN_SERVER/$IMAGE_NAME:$GITHUB_SHA"
+          az acr login --name "$ACR_NAME"
+          docker build -t "$IMAGE" .
+          docker push "$IMAGE"
+          echo "IMAGE=$IMAGE" >> "$GITHUB_ENV"
+
+      # ---- Cluster access ---------------------------------------------------------
+      - uses: azure/setup-kubectl@bda439f5f36b99b262ebdcd3613869bddb064c8e # v5.2.0
+        with:
+          version: v1.35.0
+      - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
+        with:
+          version: v4.3.2
+      - uses: azure/use-kubelogin@0ce7c36141aa27d4934872cf00b0120804c98a29 # v1.3
+        with:
+          kubelogin-version: v0.2.22
+
+      # Local accounts are disabled on the cluster, so the kubeconfig holds
+      # no certificate. kubelogin swaps in the Azure login from above.
+      - name: Get AKS credentials
+        run: |
+          az aks get-credentials -g "$RESOURCE_GROUP" -n "$AKS_NAME" --overwrite-existing
+          kubelogin convert-kubeconfig -l azurecli
+          kubectl get nodes
+
+      # ---- Secrets: GitHub secrets → Kubernetes Secrets ---------------------------
+      # `create --dry-run -o yaml | apply` = "create or update". Values are
+      # passed through env vars, never echoed, and GitHub masks them in logs.
+      - name: Create/update Kubernetes secrets
+        env:
+          POSTGRES_PASSWORD: ${{ secrets.POSTGRES_PASSWORD }}
+          JWT_SECRET: ${{ secrets.JWT_SECRET }}
+          PAYSTACK_SECRET_KEY: ${{ secrets.PAYSTACK_SECRET_KEY }}
+          GRAFANA_ADMIN_PASSWORD: ${{ secrets.GRAFANA_ADMIN_PASSWORD }}
+        run: |
+          for name in POSTGRES_PASSWORD JWT_SECRET PAYSTACK_SECRET_KEY GRAFANA_ADMIN_PASSWORD; do
+            [ -n "${!name}" ] || { echo "::error::GitHub secret $name is not set"; exit 1; }
+          done
+          apply_secret() { kubectl create secret generic "$@" --dry-run=client -o yaml | kubectl apply -f -; }
+
+          kubectl apply -f k8s/base/namespace.yaml
+          kubectl create namespace monitoring --dry-run=client -o yaml | kubectl apply -f -
+
+          apply_secret postgres-credentials -n wallet \
+            --from-literal=POSTGRES_USER=wallet \
+            --from-literal=POSTGRES_DB=wallet \
+            --from-literal=POSTGRES_PASSWORD="$POSTGRES_PASSWORD"
+          # POSTGRES_PASSWORD must be URL-safe (letters/digits), since it's
+          # embedded in this URL as-is. `openssl rand -hex 24` is ideal.
+          apply_secret wallet-api-secrets -n wallet \
+            --from-literal=DATABASE_URL="postgresql://wallet:${POSTGRES_PASSWORD}@postgres:5432/wallet" \
+            --from-literal=JWT_SECRET="$JWT_SECRET" \
+            --from-literal=PAYSTACK_SECRET_KEY="$PAYSTACK_SECRET_KEY"
+          apply_secret grafana-admin -n monitoring \
+            --from-literal=admin-user=admin \
+            --from-literal=admin-password="$GRAFANA_ADMIN_PASSWORD"
+
+      # ---- Monitoring -------------------------------------------------------------
+      # Before the app: it provides the ServiceMonitor resource type the
+      # app's manifests use. `upgrade --install` = install or update.
+      - name: Install/upgrade kube-prometheus-stack
+        if: ${{ !inputs.skip_monitoring }}
+        run: |
+          helm repo add prometheus-community https://prometheus-community.github.io/helm-charts
+          helm repo update prometheus-community
+          helm upgrade --install monitoring prometheus-community/kube-prometheus-stack \
+            --version "$KPS_CHART_VERSION" \
+            --namespace monitoring \
+            --values k8s/monitoring/kube-prometheus-stack-values.yaml \
+            --wait --timeout 10m
+
+      # ---- App --------------------------------------------------------------------
+      - name: Render AKS overlay
+        working-directory: k8s/overlays/aks
+        run: |
+          # Real values from Terraform replace the committed placeholders.
+          cat > infra.env <<EOF
+          API_DNS_LABEL=$API_DNS_LABEL
+          APP_BASE_URL=$API_URL
+          EOF
+          # Point the Deployment at the image we just pushed. (Plain YAML
+          # append = no extra tool; the overlay has no images: block.)
+          cat >> kustomization.yaml <<EOF
+
+          images:
+            - name: wallet-api
+              newName: $ACR_LOGIN_SERVER/$IMAGE_NAME
+              newTag: $GITHUB_SHA
+          EOF
+          kubectl kustomize . > /tmp/rendered.yaml
+          grep -n "image:" /tmp/rendered.yaml
+
+      - name: Apply manifests
+        run: |
+          kubectl apply -f /tmp/rendered.yaml
+          kubectl -n wallet rollout status statefulset/postgres --timeout=300s
+
+      # The new pod must pass its startup + readiness probes. If it doesn't
+      # within the timeout (crash on boot, bad config, failing migration...),
+      # put the previous version back and fail the workflow loudly.
+      - name: Wait for rollout (auto-rollback on failure)
+        run: |
+          if kubectl -n wallet rollout status deployment/wallet-api --timeout=300s; then
+            echo "Rollout succeeded."
+            exit 0
+          fi
+
+          echo "::error::Rollout of $IMAGE failed — collecting diagnostics and rolling back."
+          kubectl -n wallet get pods -o wide
+          kubectl -n wallet describe deployment/wallet-api | tail -30
+          kubectl -n wallet logs -l app.kubernetes.io/name=wallet-api --all-containers --tail=100 --prefix || true
+
+          if kubectl -n wallet rollout undo deployment/wallet-api; then
+            kubectl -n wallet rollout status deployment/wallet-api --timeout=300s
+            echo "::warning::Rolled back to the previous revision. See docs/runbook.md → 'Failed deploy'."
+          else
+            echo "::error::No previous revision to roll back to (first deploy?)."
+          fi
+          exit 1
+
+      # ---- Verify from the outside ------------------------------------------------
+      # The public IP and DNS name can take a minute or two the first time.
+      - name: Public health check
+        run: |
+          for _ in $(seq 1 30); do
+            if curl -fsS --max-time 5 "$API_URL/ready"; then
+              echo; echo "API is live at $API_URL"; exit 0
+            fi
+            sleep 10
+          done
+          echo "::error::$API_URL/ready did not answer within 5 minutes"
+          kubectl -n wallet get svc wallet-api -o wide
+          exit 1
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "## Deploy"
+            echo "- Image: \`${IMAGE:-not built}\`"
+            echo "- API: ${API_URL:-unknown}"
+            echo "- Grafana: \`kubectl -n monitoring port-forward svc/monitoring-grafana 3000:80\`"
+          } >> "$GITHUB_STEP_SUMMARY"

@@ -1,0 +1,71 @@
+# Deletes ALL Azure infrastructure for dev: cluster, registry, logs, and the
+# Postgres data and backups stored on the cluster's disks. Use it to stop
+# paying when you're not using the environment; `terraform apply` +
+# Deploy brings it back (with an empty database).
+#
+# Before running: copy a backup off the cluster if you want to keep the
+# data (docs/runbook.md → "Copy a backup to your machine").
+name: Destroy
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: 'Type "destroy" to confirm. This deletes everything, including the database.'
+        required: true
+        type: string
+
+concurrency:
+  group: terraform-dev # shares the lock with terraform.yml
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  destroy:
+    name: terraform destroy
+    if: inputs.confirm == 'destroy'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    environment: production
+    defaults:
+      run:
+        working-directory: infra
+    env:
+      TF_IN_AUTOMATION: "true"
+      TF_INPUT: "false"
+      ARM_USE_OIDC: "true"
+      ARM_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+      ARM_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+      ARM_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: 1.17.2
+          terraform_wrapper: false
+
+      - name: terraform init
+        run: terraform init -backend-config=envs/dev.backend.hcl
+
+      - name: terraform destroy
+        run: terraform destroy -auto-approve -no-color -var-file=envs/dev.tfvars
+
+      - run: echo "## Dev infrastructure destroyed" >> "$GITHUB_STEP_SUMMARY"
+
+  refuse:
+    name: Not confirmed
+    if: inputs.confirm != 'destroy'
+    runs-on: ubuntu-24.04
+    steps:
+      # The input goes through an env var, never straight into the script:
+      # `${{ }}` is pasted in before bash runs, so text like `'; rm -rf ~; '`
+      # would execute. This is GitHub Actions' classic script-injection bug.
+      - env:
+          TYPED: ${{ inputs.confirm }}
+        run: |
+          echo "::error::You typed '$TYPED', not 'destroy'. Nothing was deleted."
+          exit 1

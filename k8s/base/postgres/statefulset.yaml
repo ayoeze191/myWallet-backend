@@ -1,0 +1,92 @@
+# Postgres inside the cluster, to avoid paying for Azure Database for
+# PostgreSQL. A StatefulSet (not a Deployment) because the pod needs a
+# stable name and its own disk that follows it across restarts.
+#
+# Trade-off to be aware of: this is one pod on one node. If the node dies,
+# the DB is down until it's back. Fine for a portfolio; a real production
+# system would use the managed service.
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: postgres
+  labels:
+    app.kubernetes.io/name: postgres
+spec:
+  serviceName: postgres
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: postgres
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: postgres
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 60 # time for a clean shutdown checkpoint
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 70 # "postgres" user in the alpine image
+        runAsGroup: 70
+        fsGroup: 70 # makes the mounted disk writable by that user
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: postgres
+          image: postgres:16-alpine
+          ports:
+            - name: postgres
+              containerPort: 5432
+          # POSTGRES_USER, POSTGRES_PASSWORD, POSTGRES_DB — created by the
+          # deploy pipeline from GitHub secrets.
+          envFrom:
+            - secretRef:
+                name: postgres-credentials
+          env:
+            # A subfolder, because a fresh Azure disk contains "lost+found"
+            # and initdb refuses to use a non-empty directory.
+            - name: PGDATA
+              value: /var/lib/postgresql/data/pgdata
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+          readinessProbe:
+            exec:
+              command: ["sh", "-c", 'pg_isready -U "$POSTGRES_USER" -d "$POSTGRES_DB" -h 127.0.0.1']
+            periodSeconds: 10
+            timeoutSeconds: 5
+          livenessProbe:
+            exec:
+              command: ["sh", "-c", 'pg_isready -U "$POSTGRES_USER" -d "$POSTGRES_DB" -h 127.0.0.1']
+            initialDelaySeconds: 30
+            periodSeconds: 20
+            timeoutSeconds: 5
+            failureThreshold: 6
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/postgresql/data
+            - name: run
+              mountPath: /var/run/postgresql
+      volumes:
+        - name: run
+          emptyDir: {}
+  # Creates one disk (a PersistentVolumeClaim) for the pod. Deleting the
+  # pod keeps the disk; deleting the cluster does not.
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        # No storageClassName: use the cluster's default class. On AKS that's
+        # an Azure Standard SSD managed disk; on kind it's a local folder.
+        resources:
+          requests:
+            storage: 4Gi # smallest billing tier for Standard SSD anyway
